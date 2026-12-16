@@ -1,5 +1,5 @@
 # ============================================================
-# Driver Safety Monitor (with EAR Simulation + Real-time SocketIO)
+# Driver Safety Monitor (Real-time SocketIO)
 # ============================================================
 
 import eventlet
@@ -7,7 +7,6 @@ eventlet.monkey_patch()
 
 import os
 import time
-import random
 from datetime import datetime
 from flask import Flask, render_template, request, jsonify, send_from_directory
 from flask_socketio import SocketIO
@@ -52,6 +51,8 @@ drivers_data = [
     {"id": 3, "name": "Mike Johnson", "vehicle": "Car C789", "status": "danger", "location": "City Center", "phone": "+1-555-0103"}
 ]
 
+request_times = {}
+
 # ---------------------------------------------
 # STATIC AND WEB ROUTES
 # ---------------------------------------------
@@ -61,7 +62,7 @@ def serve_static(filename):
 
 @app.route('/')
 def index():
-    return render_template('index.html')
+    return send_from_directory(app.root_path, 'index3.html')
 
 @app.route('/test', methods=['GET'])
 def test_func():
@@ -85,6 +86,13 @@ def eye_hook():
         "sensitivity": <float>
     }
     """
+    # Rate limit: at most 10 requests per second from each client
+    now = time.time()
+    recent = [t for t in request_times.get(request.remote_addr, []) if now - t < 1]
+    if len(recent) >= 10:
+        return jsonify({"error": "Too many requests"}), 429
+    request_times[request.remote_addr] = recent + [now]
+
     try:
         data = request.get_json(force=True)
     except Exception:
@@ -99,17 +107,11 @@ def eye_hook():
     except (ValueError, TypeError):
         duration = 0.0
 
-    # 👁️ EAR simulation logic based on eye status
+    # EAR measured on the Raspberry Pi
     status = data.get("status", "unknown").lower()
-
-    if status == "closed":
-        # Eyes closed → simulate EAR between 0.10–0.24
-        ear_value = round(random.uniform(0.10, 0.24), 3)
-    elif status == "open":
-        # Eyes open → simulate EAR between 2.50–3.50
-        ear_value = round(random.uniform(0.250, 0.350), 3)
-    else:
-        # Unknown → no valid EAR
+    try:
+        ear_value = round(float(data.get("ear", 0.0)), 3)
+    except (ValueError, TypeError):
         ear_value = 0.0
 
     # Update global state
@@ -216,6 +218,6 @@ def handle_message(data):
 # MAIN
 # ---------------------------------------------
 if __name__ == '__main__':
-    print("🚀 Starting Driver Monitoring Dashboard with EAR simulation on http://0.0.0.0:5000")
+    print("🚀 Starting Driver Monitoring Dashboard on http://0.0.0.0:5000")
     print("📡 Socket.IO server ready for connections")
     socketio.run(app, host='0.0.0.0', port=5000, debug=True)

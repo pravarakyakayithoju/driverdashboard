@@ -1,20 +1,15 @@
-# ============================================================
-# Driver Safety Monitor (with EAR Simulation + Real-time SocketIO)
-# ============================================================
+# Flask and Socket.IO server for the drowsiness dashboard.
 
 import eventlet
 eventlet.monkey_patch()
 
 import os
 import time
-import random
 from datetime import datetime
-from flask import Flask, render_template, request, jsonify, send_from_directory
+from flask import Flask, request, jsonify, send_from_directory
 from flask_socketio import SocketIO
 
-# ---------------------------------------------
-# APP INITIALIZATION
-# ---------------------------------------------
+# App initialization
 app = Flask(__name__)
 app.config['SECRET_KEY'] = 'driver_safety_monitor_secret_key'
 
@@ -25,9 +20,7 @@ socketio = SocketIO(app,
                     logger=True,
                     engineio_logger=False)
 
-# ---------------------------------------------
-# GLOBAL STATE VARIABLES
-# ---------------------------------------------
+# Global state variables
 latest_eye = {
     "status": "open",
     "duration": 0.0,
@@ -35,7 +28,7 @@ latest_eye = {
     "alert_type": None,
     "alert_message": None,
     "sensitivity": 1.0,
-    "ear_value": 0.0,       # 👁️ Eye Aspect Ratio
+    "ear_value": 0.0,       # Eye Aspect Ratio
     "timestamp": datetime.now().strftime("%H:%M:%S")
 }
 
@@ -52,25 +45,40 @@ drivers_data = [
     {"id": 3, "name": "Mike Johnson", "vehicle": "Car C789", "status": "danger", "location": "City Center", "phone": "+1-555-0103"}
 ]
 
-# ---------------------------------------------
-# STATIC AND WEB ROUTES
-# ---------------------------------------------
+# Rate limiting (token bucket per client address)
+BUCKET_CAPACITY = 10
+REFILL_PER_SECOND = 5
+buckets = {}
+
+
+def allow_request(client, now=None):
+    now = time.monotonic() if now is None else now
+    tokens, last = buckets.get(client, (BUCKET_CAPACITY, now))
+    tokens = min(BUCKET_CAPACITY, tokens + (now - last) * REFILL_PER_SECOND)
+    allowed = tokens >= 1
+    buckets[client] = (tokens - 1 if allowed else tokens, now)
+    return allowed
+
+
+# Static and web routes
 @app.route('/static/<path:filename>')
 def serve_static(filename):
     return send_from_directory(os.path.join(app.root_path, 'static'), filename)
 
 @app.route('/')
 def index():
-    return render_template('index.html')
+    return send_from_directory(app.root_path, 'index3.html')
+
+@app.route('/error.mp3')
+def alert_sound():
+    return send_from_directory(os.path.join(app.root_path, 'static', 'sounds'), 'error.mp3')
 
 @app.route('/test', methods=['GET'])
 def test_func():
     return jsonify({"ok": True}), 200
 
 
-# ---------------------------------------------
-# POST ENDPOINT FOR RASPBERRY PI (DATA RECEIVER)
-# ---------------------------------------------
+# Post endpoint for raspberry pi (data receiver)
 @app.route('/eye', methods=['POST'])
 def eye_hook():
     """
@@ -78,6 +86,7 @@ def eye_hook():
     Expected JSON:
     {
         "status": "open"/"closed",
+        "ear": <float>,
         "duration": <float>,
         "alert_level": "normal"/"warning"/"danger",
         "alert_type": "blink"/"drowsy"/etc,
@@ -85,6 +94,9 @@ def eye_hook():
         "sensitivity": <float>
     }
     """
+    if not allow_request(request.remote_addr):
+        return jsonify({"error": "Too many requests"}), 429
+
     try:
         data = request.get_json(force=True)
     except Exception:
@@ -99,18 +111,12 @@ def eye_hook():
     except (ValueError, TypeError):
         duration = 0.0
 
-    # 👁️ EAR simulation logic based on eye status
-    status = data.get("status", "unknown").lower()
-
-    if status == "closed":
-        # Eyes closed → simulate EAR between 0.10–0.24
-        ear_value = round(random.uniform(0.10, 0.24), 3)
-    elif status == "open":
-        # Eyes open → simulate EAR between 2.50–3.50
-        ear_value = round(random.uniform(0.250, 0.350), 3)
-    else:
-        # Unknown → no valid EAR
+    status = str(data.get("status", "unknown")).lower()
+    try:
+        ear_value = round(float(data.get("ear", 0.0)), 3)
+    except (ValueError, TypeError):
         ear_value = 0.0
+    previous_level = latest_eye.get("alert_level")
 
     # Update global state
     latest_eye.update({
@@ -125,22 +131,21 @@ def eye_hook():
     })
 
     # Update statistics
-    update_statistics(data, ear_value)
+    update_statistics(data, ear_value, previous_level)
 
     # Emit to all connected dashboards
     socketio.emit('eye_status', latest_eye)
     socketio.emit('statistics_update', eye_statistics)
 
-    print(f"📩 EAR={ear_value:.3f} | Status={latest_eye['status']} | Duration={duration}")
+    print(f"EAR={ear_value:.3f} | Status={latest_eye['status']} | Duration={duration}")
     return jsonify({"ok": True}), 200
 
 
-# ---------------------------------------------
-# STATISTICS HANDLER
-# ---------------------------------------------
-def update_statistics(data, ear_value):
+# Statistics handler
+def update_statistics(data, ear_value, previous_level):
     """Update stats and alert history"""
-    if data.get('alert_level') and data['alert_level'] != latest_eye.get('alert_level'):
+    level = data.get('alert_level')
+    if level in ('warning', 'danger') and level != previous_level:
         eye_statistics["total_alerts"] += 1
 
     if data.get('status') == 'closed' and data.get('duration', 0) > eye_statistics["max_closure_time"]:
@@ -159,9 +164,7 @@ def update_statistics(data, ear_value):
     eye_statistics["alert_history"] = eye_statistics["alert_history"][-50:]
 
 
-# ---------------------------------------------
-# STATS & DRIVERS ROUTES
-# ---------------------------------------------
+# Stats & drivers routes
 @app.route('/statistics', methods=['GET'])
 def get_statistics():
     return jsonify(eye_statistics), 200
@@ -182,23 +185,21 @@ def get_drivers():
     return jsonify(drivers_data), 200
 
 
-# ---------------------------------------------
-# SOCKET.IO EVENTS
-# ---------------------------------------------
+# Socket.io events
 @socketio.on('connect')
 def handle_connect():
-    print(f"✅ Client connected: {request.sid}")
+    print(f"Client connected: {request.sid}")
     socketio.emit('eye_status', latest_eye, room=request.sid)
     socketio.emit('statistics_update', eye_statistics, room=request.sid)
     socketio.emit('drivers_update', drivers_data, room=request.sid)
 
 @socketio.on('disconnect')
 def handle_disconnect():
-    print(f"❌ Client disconnected: {request.sid}")
+    print(f"Client disconnected: {request.sid}")
 
 @socketio.on('sos_emergency')
 def handle_sos(data):
-    print(f"🚨 SOS Emergency received: {data}")
+    print(f"SOS Emergency received: {data}")
     socketio.emit('sos_alert', {
         'driver_id': data.get('driver_id'),
         'timestamp': data.get('timestamp'),
@@ -208,14 +209,12 @@ def handle_sos(data):
 
 @socketio.on('message')
 def handle_message(data):
-    print(f"💬 Message received: {data}")
+    print(f"Message received: {data}")
     socketio.emit('message', data)
 
 
-# ---------------------------------------------
-# MAIN
-# ---------------------------------------------
+# Main
 if __name__ == '__main__':
-    print("🚀 Starting Driver Monitoring Dashboard with EAR simulation on http://0.0.0.0:5000")
-    print("📡 Socket.IO server ready for connections")
-    socketio.run(app, host='0.0.0.0', port=5000, debug=True)
+    print("Starting Driver Monitoring Dashboard on http://0.0.0.0:5000")
+    print("Socket.IO server ready for connections")
+    socketio.run(app, host='0.0.0.0', port=5000, debug=False)
